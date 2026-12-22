@@ -1,0 +1,116 @@
+name: Build Android (private source)
+
+# Builds run here because public-repo Actions minutes are free.
+# App source and signing material live ONLY in the private repo
+# tlsgusdlf33/G_T33_1 and are checked out at build time with a token.
+# Nothing built here is published from this repo: no artifacts, no releases.
+# Finished APK/AAB files are sent back to the private repo's Releases.
+
+on:
+  workflow_dispatch:
+    inputs:
+      private_ref:
+        description: "Private repo branch/tag to build"
+        required: false
+        default: "main"
+      release_tag:
+        description: "Release tag in private repo (blank = build-YYYYMMDD-HHMM)"
+        required: false
+        default: ""
+  # Manual runs only for now (app code not migrated yet, so a schedule
+  # would just fail weekly). No push/PR triggers: outside pull requests
+  # must never run this workflow. Re-add a schedule after code migration.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out public build-runner repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Guard - no app source or signing material in public repo
+        run: bash .github/scripts/guard.sh
+
+      - name: Check out private app repo
+        uses: actions/checkout@v4
+        with:
+          repository: tlsgusdlf33/G_T33_1
+          ref: ${{ inputs.private_ref || 'main' }}
+          token: ${{ secrets.G_T33_1_TOKEN }}
+          path: private-app
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build APK and AAB
+        working-directory: private-app
+        env:
+          # Signing passwords are read from this repo's Actions secrets.
+          # The keystore file itself is never committed here; the private
+          # build script resolves it from the private checkout.
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # Keep private source details out of the public Actions log.
+          bash scripts/build-android.sh > build.log 2>&1 || {
+            echo "::error::Build failed. Last lines of the build log:"
+            tail -n 40 build.log
+            exit 1
+          }
+          ls -la dist-release
+
+      - name: Send APK/AAB to private repo release
+        env:
+          GH_TOKEN: ${{ secrets.G_T33_1_TOKEN }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG_INPUT:-}"
+          if [ -z "$tag" ]; then
+            tag="build-$(date -u +%Y%m%d-%H%M)"
+          fi
+          echo "Release tag: $tag"
+          if gh release view "$tag" --repo tlsgusdlf33/G_T33_1 >/dev/null 2>&1; then
+            gh release upload "$tag" private-app/dist-release/* \
+              --repo tlsgusdlf33/G_T33_1 --clobber
+          else
+            gh release create "$tag" private-app/dist-release/* \
+              --repo tlsgusdlf33/G_T33_1 \
+              --title "$tag" \
+              --notes "Android build from private source. APK/AAB attached."
+          fi
+
+      - name: Prune old private releases (keep newest 2)
+        env:
+          GH_TOKEN: ${{ secrets.G_T33_1_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Keep the newest build plus one rollback copy; delete older ones.
+          gh release list --repo tlsgusdlf33/G_T33_1 --limit 50 \
+            --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[2:][] | .tagName' |
+          while read -r old; do
+            [ -n "$old" ] || continue
+            echo "Deleting old release: $old"
+            gh release delete "$old" --repo tlsgusdlf33/G_T33_1 --yes --cleanup-tag
+          done
