@@ -5,6 +5,13 @@ name: Build Android (private source)
 # tlsgusdlf33/G_T33_1 and are checked out at build time with a token.
 # Nothing built here is published from this repo: no artifacts, no releases.
 # Finished APK/AAB files are sent back to the private repo's Releases.
+# Repository cleanup rules:
+# - Private repo Releases keep only the newest build; older ones are deleted.
+# - This public repo keeps no build materials after a build.
+# - Never delete: build files (this workflow), gh-pages OTA bundles and
+#   app-config, or the newest private release.
+# - Workflow run records are deleted automatically; the current run remains
+#   and is deleted on the next build.
 
 on:
   workflow_dispatch:
@@ -23,6 +30,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: android-build
@@ -100,17 +108,37 @@ jobs:
               --notes "Android build from private source. APK/AAB attached."
           fi
 
-      - name: Prune old private releases (keep newest 2)
+      - name: Prune old private releases (keep newest only)
         env:
           GH_TOKEN: ${{ secrets.G_T33_1_TOKEN }}
         run: |
           set -euo pipefail
-          # Keep the newest build plus one rollback copy; delete older ones.
+          # Keep only the newest build; delete every older release.
           gh release list --repo tlsgusdlf33/G_T33_1 --limit 50 \
             --json tagName,createdAt \
-            --jq 'sort_by(.createdAt) | reverse | .[2:][] | .tagName' |
+            --jq 'sort_by(.createdAt) | reverse | .[1:][] | .tagName' |
           while read -r old; do
             [ -n "$old" ] || continue
             echo "Deleting old release: $old"
             gh release delete "$old" --repo tlsgusdlf33/G_T33_1 --yes --cleanup-tag
           done
+
+      - name: Delete previous workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # Delete every earlier run record. The current run cannot be
+          # deleted while it is running; it remains as the single record
+          # and is deleted on the next build.
+          gh api "repos/$REPO/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.id != $CURRENT_RUN_ID) | .id" |
+          while read -r run_id; do
+            [ -n "$run_id" ] || continue
+            echo "Deleting workflow run: $run_id"
+            gh api -X DELETE "repos/$REPO/actions/runs/$run_id" || true
+          done
+          echo "Current run $CURRENT_RUN_ID remains and will be deleted on the next build."
