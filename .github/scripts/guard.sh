@@ -6,7 +6,7 @@ set -euo pipefail
 fail=0
 while IFS= read -r -d '' f; do
   case "$f" in
-    ./README.md|./.github/workflows/build.yml|./.github/scripts/guard.sh)
+    ./README.md|./.github/workflows/build.yml|./.github/scripts/guard.sh|./privacy.html|./app-ads.txt)
       ;;
     *)
       echo "::error::Forbidden file in public build repo: $f"
